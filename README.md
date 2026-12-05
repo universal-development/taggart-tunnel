@@ -9,6 +9,7 @@ SSH jump hosts and securely access internal, non-public services (such as RDP, d
 
 - 🔐 **Secure multi-hop SSH tunneling**
 - 🔀 **Multiple port forwards** in one tunnel (for example SSH and RDP)
+- 🖥️ **Tunnel dashboard** (`tt-ui`): run, watch and restart many configs in one tmux session
 - 🔧 **Per-host configuration**: user, port, and identity file
 - 🧱 **Supports non-SSH services** (RDP, HTTP, DBs)
 - ⚡ **Fully self-contained Bash script** (no extra tools required)
@@ -62,9 +63,40 @@ HOST_CHAIN=(
 
 ---
 
+## 🖥️ Run Many Tunnels (`tt-ui`)
+
+`bin/tt-ui` runs each config of a directory as a window of one tmux session (`tunnels`).
+
+```bash
+bin/tt-ui -d ./configs up 'xr*'      # start all xr*.conf tunnels
+bin/tt-ui -d ./configs status        # state of each config
+bin/tt-ui -d ./configs               # dashboard (same as: task ui DIR=./configs)
+bin/tt-ui -d ./configs restart xr1   # stop and start
+bin/tt-ui -d ./configs stop 'xr*'    # stop a group
+```
+
+Dashboard keys: `enter` start, `ctrl-x` stop, `ctrl-r` restart, `ctrl-o` open the tunnel window,
+`ctrl-l` refresh, `tab` mark, `alt-a` mark all, `esc` quit. Type a filter (for example `xr`) and press
+`alt-a` to act on a group. The preview shows the forwards, the last output lines and the config.
+
+| State | Meaning |
+|---|---|
+| `up` | the window runs and all local ports listen |
+| `wait` | the window runs, not all local ports listen yet |
+| `dead` | the tunnel exited; its window stays open and shows the error |
+| `ext` | a local port listens, but not from `tt-ui` |
+| `-` | stopped |
+
+- A config can set `DYNAMIC_COMMAND`. Then `tt-ui` runs that command instead of `tt.sh`.
+- `TT_SESSION` changes the session name. `TT_TMUX_SOCKET` runs the tunnels on a separate tmux server.
+- `task test` runs the `tt-ui` checks on a private tmux server with a local `sshd`.
+
+---
+
 ## 📦 Dependencies
 
 - Runtime: `bash` (POSIX shell), `ssh` client, `mktemp` (coreutils), and access to your SSH keys.
+- Dashboard (`tt-ui`): `tmux`, and `fzf` for the dashboard view. `ss` (Linux) or `lsof` (macOS) for the port state.
 - Optional (development): `task` (https://taskfile.dev), `shellcheck` (lint), `shfmt` (format). These improve contributor workflow but are not required to run the tunnel.
 
 Install Task if you plan to use the provided `Taskfile.yml` tasks: see https://taskfile.dev/#/installation.

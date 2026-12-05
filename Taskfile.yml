@@ -1,8 +1,9 @@
 version: '3'
 
 vars:
-  SCRIPTS: bin/tt.sh
+  SCRIPTS: bin/tt.sh bin/tt-ui test/tt-ui-test.sh
   CONFIG: ./example-tt-chain.conf
+  DIR: .
   SHELLCHECK: '{{.SHELLCHECK | default "shellcheck"}}'
   SHFMT: '{{.SHFMT | default "shfmt"}}'
 
@@ -16,6 +17,16 @@ tasks:
     desc: Run tunnel (override with CONFIG=./your.conf)
     cmds:
       - bin/tt.sh {{.CONFIG}}
+
+  ui:
+    desc: Open the tunnel dashboard for a config directory (override with DIR=./configs)
+    cmds:
+      - bin/tt-ui -d {{.DIR}}
+
+  test:
+    desc: Run tt-ui checks on a private tmux server (needs tmux, fzf, python3, sshd)
+    cmds:
+      - test/tt-ui-test.sh
 
   lint:
     desc: Run shellcheck on Bash scripts

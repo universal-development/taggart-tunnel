@@ -2,14 +2,20 @@
 
 ## Project Structure & Module Organization
 - `bin/tt.sh`: Main Bash script that builds a multi-hop SSH tunnel using a generated, temporary SSH config.
+- `bin/tt-ui`: Runs many configs of a directory as windows of one tmux session, with an fzf dashboard.
+- `test/tt-ui-test.sh`: `tt-ui` checks on a private tmux server (stub tt and a local `sshd`).
 - `example-tt-chain.conf`: Sample config showing the `FORWARDS` array (`LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` entries) and `HOST_CHAIN`.
 - `README.md` and `LICENSE`: Usage overview and license.
 
 ## Build, Test, and Development Commands
 - Run locally: `task run CONFIG=./example-tt-chain.conf`
   - Starts one local forward per `FORWARDS` entry through the `HOST_CHAIN`, in one SSH connection.
+- Dashboard: `task ui DIR=./configs`
+  - Opens `tt-ui` for all `*.conf` files in `DIR`.
+- Test: `task test`
+  - Runs `test/tt-ui-test.sh`. It never uses your own tmux server.
 - Lint: `task lint`
-  - Runs `shellcheck` on `bin/tt.sh` (override with `SHELLCHECK=/path/to/shellcheck`).
+  - Runs `shellcheck` on the Bash scripts (override with `SHELLCHECK=/path/to/shellcheck`).
 - Format: `task format`
   - Uses `shfmt -w` for consistent Bash formatting.
 Note: Install Task from https://taskfile.dev/#/installation.

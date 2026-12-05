@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# --- helpers ---------------------------------------------------------------
+err()  { printf '❌ %s\n' "$*" >&2; }
+info() { printf '➜ %s\n' "$*"; }
+die()  { err "$*"; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 not found in PATH"; }
+
+usage() {
+  cat <<'EOF'
+tt-ui - run and watch many taggart-tunnel configs in one tmux session
+
+Usage: tt-ui [-d DIR] [COMMAND] [NAME|GLOB]...
+
+Commands:
+  ui                     open the dashboard (default)
+  up NAME|GLOB...        start tunnels, e.g. tt-ui up 'xr*'
+  stop NAME|GLOB...      stop tunnels
+  restart NAME|GLOB...   stop and start tunnels
+  status                 print the state of each config
+  help                   show this help
+
+NAME is a config file name in DIR without ".conf". Quote globs.
+
+Each tunnel runs as tmux window "tt-<name>" in session "tunnels". If a tunnel
+exits, its window stays open and shows the error.
+
+Dashboard keys:
+  enter start   ctrl-x stop   ctrl-r restart   ctrl-o open window
+  ctrl-l refresh   tab mark   alt-a mark all   esc quit
+
+States:
+  up    all local ports listen       dead  tunnel exited (window shows why)
+  wait  tunnel starts or waits       ext   port listens, not from tt-ui
+  -     stopped
+
+A config can set DYNAMIC_COMMAND. Then tt-ui runs that command instead of tt.
+
+Environment:
+  TT_DIR          config directory (default: current directory, -d overrides)
+  TT_SESSION      tmux session name (default: tunnels)
+  TT_TMUX_SOCKET  socket path of a separate tmux server (default: your server)
+  TT_BIN          tunnel script (default: tt.sh next to tt-ui)
+EOF
+}
+
+# --- settings --------------------------------------------------------------
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+TT_BIN="${TT_BIN:-$(dirname "$SELF")/tt.sh}"
+TT_DIR="${TT_DIR:-.}"
+TT_SESSION="${TT_SESSION:-tunnels}"
+TT_TMUX_SOCKET="${TT_TMUX_SOCKET:-}"
+PREFIX="tt-"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d|--dir)
+      [[ -n "${2:-}" ]] || die "-d needs a directory"
+      TT_DIR="$2"
+      shift 2
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) break ;;
+  esac
+done
+[[ -d "$TT_DIR" ]] || die "Config directory not found: $TT_DIR"
+TT_DIR="$(cd "$TT_DIR" && pwd)"
+
+TMUX_CMD=(tmux)
+if [[ -n "$TT_TMUX_SOCKET" ]]; then
+  TMUX_CMD=(tmux -S "$TT_TMUX_SOCKET")
+fi
+tm() { "${TMUX_CMD[@]}" "$@"; }
+
+tag_of() { printf '%s%s' "$PREFIX" "${1//[.:]/-}"; }
+
+# --- config ----------------------------------------------------------------
+# Prints "<local ports>\t<listen>:<forwards>" for FORWARDS and LOCAL_PORT configs.
+config_summary() {
+  (
+    set +eu
+    LOCAL_PORT="" REMOTE_HOST="" REMOTE_PORT="" LISTEN_ADDR="" FORWARDS=()
+    # shellcheck disable=SC1090
+    source "$1" >/dev/null 2>&1
+    local specs=("${FORWARDS[@]}") spec ports="" fwd=""
+    if [[ -n "$LOCAL_PORT" ]]; then
+      specs+=("${LOCAL_PORT}:${REMOTE_HOST:-?}:${REMOTE_PORT:-?}")
+    fi
+    for spec in "${specs[@]}"; do
+      ports+="${ports:+,}${spec%%:*}"
+      fwd+="${fwd:+, }${spec%%:*} -> ${spec#*:}"
+    done
+    printf '%s\t%s:%s\n' "${ports:-?}" "${LISTEN_ADDR:-127.0.0.1}" "${fwd:-?}"
+  )
+}
+
+# Prints the shell command that runs one config: DYNAMIC_COMMAND or tt.
+runner_for() {
+  local conf="$1" dyn
+  dyn="$(bash -c 'DYNAMIC_COMMAND=""; source "$1" >/dev/null 2>&1; printf %s "$DYNAMIC_COMMAND"' _ "$conf")"
+  if [[ -n "$dyn" ]]; then
+    printf 'exec bash -lc %q' "$dyn"
+    return 0
+  fi
+  printf 'exec %q %q' "$TT_BIN" "$conf"
+}
+
+# Prints config names; an argument with * ? or [ is a glob over DIR/*.conf.
+resolve_names() {
+  local arg conf matched
+  for arg in "$@"; do
+    if [[ "$arg" != *[\*\?\[]* ]]; then
+      printf '%s\n' "$arg"
+      continue
+    fi
+    matched=0
+    while IFS= read -r conf; do
+      basename "$conf" .conf
+      matched=1
+    done < <(compgen -G "$TT_DIR/${arg}.conf" || true)
+    [[ "$matched" -eq 1 ]] || err "No config matches '$arg'"
+  done
+}
+
+# --- tmux and port state ---------------------------------------------------
+# Prints "<tag>\t<tmux target>\t<pane dead 0|1>" for each tt-* window or session.
+tunnel_panes() {
+  local fmt=$'#{session_name}\t#{window_name}\t#{session_name}:#{window_index}\t#{pane_dead}'
+  tm list-panes -a -F "$fmt" 2>/dev/null |
+    awk -F'\t' -v p="$PREFIX" '
+      index($2, p) == 1 { print $2 "\t=" $3 "\t" $4; next }
+      index($1, p) == 1 { print $1 "\t=" $1 ":\t" $4 }' || true
+}
+
+# Prints "<tmux target>\t<pane dead 0|1>" for one tag, or nothing.
+lookup() {
+  tunnel_panes | awk -F'\t' -v t="$1" '$1 == t && !found { print $2 "\t" $3; found = 1 }'
+}
+
+listening_ports() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -Htln 2>/dev/null | awk '{ n = split($4, a, ":"); print a[n] }' || true
+    return 0
+  fi
+  lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { n = split($9, a, ":"); print a[n] }' || true
+}
+
+# --- actions ---------------------------------------------------------------
+start_one() {
+  local name="$1" conf="$TT_DIR/$1.conf" state script
+  if [[ ! -f "$conf" ]]; then
+    err "Config not found: $conf"
+    return 1
+  fi
+  state="$(lookup "$(tag_of "$name")")"
+  if [[ -n "$state" && "${state##*$'\t'}" == 0 ]]; then
+    info "Already running: $name"
+    return 0
+  fi
+  if [[ -n "$state" ]]; then
+    tm kill-window -t "${state%%$'\t'*}" 2>/dev/null || true
+  fi
+  script="tmux set-option -w -t \"\$TMUX_PANE\" remain-on-exit on; $(runner_for "$conf")"
+  local create=(new-session -d -s "$TT_SESSION")
+  if tm has-session -t "=$TT_SESSION" 2>/dev/null; then
+    create=(new-window -d -t "=$TT_SESSION:")
+  fi
+  tm "${create[@]}" -n "$(tag_of "$name")" bash -c "$script"
+  info "Started $name ($(config_summary "$conf" | cut -f2))"
+}
+
+stop_one() {
+  local name="$1" target
+  target="$(lookup "$(tag_of "$name")" | cut -f1)"
+  if [[ -z "$target" ]]; then
+    err "Not running: $name"
+    return 1
+  fi
+  tm kill-window -t "$target"
+  info "Stopped $name"
+}
+
+restart_one() {
+  stop_one "$1" >/dev/null 2>&1 || true
+  start_one "$1"
+}
+
+# Runs one action for each resolved name; returns 1 if one action fails.
+for_each() {
+  local fn="$1" name rc=0
+  shift
+  while IFS= read -r name; do
+    "$fn" "$name" || rc=1
+  done < <(resolve_names "$@")
+  return "$rc"
+}
+
+open_window() {
+  local target
+  target="$(lookup "$(tag_of "$1")" | cut -f1)"
+  [[ -n "$target" ]] || return 0
+  tm switch-client -t "$target"
+}
+
+# --- views -----------------------------------------------------------------
+# Prints one row per config: "<name>\t<state> <name> <ports> <forwards>".
+print_rows() {
+  local -A dead=() listen=()
+  local -a plist
+  local tag target d p conf name summary ports fwd state color up
+  while IFS=$'\t' read -r tag target d; do
+    if [[ -z "${dead[$tag]:-}" ]]; then
+      dead[$tag]="$d"
+    fi
+  done < <(tunnel_panes)
+  while IFS= read -r p; do
+    listen[$p]=1
+  done < <(listening_ports)
+  for conf in "$TT_DIR"/*.conf; do
+    [[ -f "$conf" ]] || continue
+    name="$(basename "$conf" .conf)"
+    tag="$(tag_of "$name")"
+    summary="$(config_summary "$conf")"
+    ports="${summary%%$'\t'*}"
+    fwd="${summary#*$'\t'}"
+    IFS=, read -r -a plist <<< "$ports"
+    up=0
+    for p in "${plist[@]}"; do
+      if [[ -n "${listen[$p]:-}" ]]; then
+        up=$((up + 1))
+      fi
+    done
+    state="-" color=$'\033[2m'
+    if ((up > 0)); then
+      state="ext" color=$'\033[34m'
+    fi
+    case "${dead[$tag]:-}" in
+      1) state="dead" color=$'\033[31m' ;;
+      0)
+        state="wait" color=$'\033[33m'
+        if ((up == ${#plist[@]})); then
+          state="up" color=$'\033[32m'
+        fi
+        ;;
+    esac
+    printf '%s\t%s%-4s\033[0m  %-36s %-12s %s\n' "$name" "$color" "$state" "$name" "$ports" "$fwd"
+  done
+}
+
+status() {
+  if [[ -t 1 ]]; then
+    print_rows | cut -f2
+    return 0
+  fi
+  print_rows | cut -f2 | sed $'s/\033\\[[0-9;]*m//g'
+}
+
+preview() {
+  local conf="$TT_DIR/$1.conf" target
+  [[ -f "$conf" ]] || return 0
+  printf '%s\n\n' "$(config_summary "$conf" | cut -f2)"
+  target="$(lookup "$(tag_of "$1")" | cut -f1)"
+  if [[ -n "$target" ]]; then
+    printf '\033[1m-- output (%s) --\033[0m\n' "$target"
+    tm capture-pane -p -J -t "$target" 2>/dev/null | grep -v '^$' | tail -n 15 || true
+    printf '\n'
+  fi
+  printf '\033[1m-- %s --\033[0m\n' "$conf"
+  cat "$conf"
+}
+
+# Runs the fzf dashboard; each key calls tt-ui again and reloads the rows.
+dashboard() {
+  local self
+  self="$(printf '%q -d %q' "$SELF" "$TT_DIR")"
+  print_rows | fzf --ansi --multi --layout=reverse --no-sort \
+    --prompt='tunnels> ' --delimiter='\t' --with-nth=2 \
+    --header='enter start | ctrl-x stop | ctrl-r restart | ctrl-o open window | ctrl-l refresh | tab mark | alt-a mark all | esc quit' \
+    --preview="$self _preview {1}" --preview-window='right:50%:wrap' \
+    --bind="enter:execute-silent($self up {+1})+deselect-all+reload($self _rows)" \
+    --bind="ctrl-x:execute-silent($self stop {+1})+deselect-all+reload($self _rows)" \
+    --bind="ctrl-r:execute-silent($self restart {+1})+deselect-all+reload($self _rows)" \
+    --bind="ctrl-o:execute-silent($self _open {1})" \
+    --bind="ctrl-l:reload($self _rows)+refresh-preview" \
+    --bind='alt-a:select-all' || true
+}
+
+# Opens the dashboard window of the session and shows it.
+open_ui() {
+  local cmd
+  cmd="$(printf 'export TT_SESSION=%q TT_TMUX_SOCKET=%q TT_BIN=%q; exec %q -d %q _dashboard' \
+    "$TT_SESSION" "$TT_TMUX_SOCKET" "$TT_BIN" "$SELF" "$TT_DIR")"
+  if ! tm has-session -t "=$TT_SESSION" 2>/dev/null; then
+    tm new-session -d -s "$TT_SESSION" -n dashboard bash -c "$cmd"
+  fi
+  if ! tm list-windows -t "=$TT_SESSION" -F '#{window_name}' | grep -qx dashboard; then
+    tm new-window -d -t "=$TT_SESSION:" -n dashboard bash -c "$cmd"
+  fi
+  if [[ -n "${TMUX:-}" && -z "$TT_TMUX_SOCKET" ]]; then
+    exec tmux switch-client -t "=$TT_SESSION:=dashboard"
+  fi
+  exec env -u TMUX "${TMUX_CMD[@]}" attach -t "=$TT_SESSION:=dashboard"
+}
+
+# --- main ------------------------------------------------------------------
+cmd="${1:-ui}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+case "$cmd" in
+  up|stop|restart)
+    need tmux
+    [[ $# -gt 0 ]] || die "Usage: tt-ui $cmd NAME|GLOB..."
+    ;;
+esac
+case "$cmd" in
+  ui) need tmux; need fzf; open_ui ;;
+  up) for_each start_one "$@" ;;
+  stop) for_each stop_one "$@" ;;
+  restart) for_each restart_one "$@" ;;
+  status) status ;;
+  help) usage ;;
+  _rows) print_rows ;;
+  _preview) preview "${1:-}" ;;
+  _open) open_window "${1:-}" ;;
+  _dashboard) dashboard ;;
+  *) die "Unknown command: $cmd (see: tt-ui help)" ;;
+esac
