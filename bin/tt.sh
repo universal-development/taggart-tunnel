@@ -8,7 +8,6 @@ info() { printf '➜ %s\n' "$*"; }
 die()  { err "$*"; exit 1; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 is_array() { [[ "$(declare -p "$1" 2>/dev/null)" == "declare -a"* ]]; }
-prefix_lines() { local line; while IFS= read -r line; do printf '[%s] %s\n' "$1" "$line"; done; }
 
 # --- input/config ----------------------------------------------------------
 CONFIG_FILE="${1:-./tt-chain.conf}"
@@ -105,8 +104,13 @@ esac
 
 # --- temp ssh config -------------------------------------------------------
 TMP_SSH_CONFIG=$(mktemp)
-declare -A TUNNEL_PIDS=()
-trap 'if (( ${#TUNNEL_PIDS[@]} > 0 )); then kill "${!TUNNEL_PIDS[@]}" 2>/dev/null || true; fi; rm -f "$TMP_SSH_CONFIG"' EXIT
+CTL_DIR=""
+MASTERS=()
+_m=""
+trap 'for _m in "${MASTERS[@]}"; do ssh -F "$TMP_SSH_CONFIG" -O exit "$_m" >/dev/null 2>&1 || true; done; [[ -z "$CTL_DIR" ]] || rm -rf "$CTL_DIR"; rm -f "$TMP_SSH_CONFIG"' EXIT
+if (( ${#TUNNEL_SPECS[@]} > 0 )); then
+  CTL_DIR=$(mktemp -d /tmp/tt.XXXXXX)
+fi
 
 # Global defaults to improve tunnel reliability and avoid hostkey prompts
 {
@@ -114,10 +118,15 @@ trap 'if (( ${#TUNNEL_PIDS[@]} > 0 )); then kill "${!TUNNEL_PIDS[@]}" 2>/dev/nul
   echo "  ExitOnForwardFailure yes"
   echo "  ServerAliveInterval 60"
   echo "  ServerAliveCountMax 3"
+  if [[ -n "$CTL_DIR" ]]; then
+    echo "  ControlPath $CTL_DIR/%n"
+    echo "  LogLevel ERROR"
+  fi
 } >> "$TMP_SSH_CONFIG"
 
 declare -A HOP_ALIAS=()
 HOP_DESCRIPTIONS=()
+declare -A HOP_LABEL=()
 # Writes one Host block per distinct hop; sets HOP to its alias.
 add_hop() {
   local entry="$1" userhostport key user hostport host port alias perm
@@ -143,7 +152,7 @@ add_hop() {
     if [[ ! -f "$key" ]]; then
       warn "Identity file not found for $alias: $key"
     else
-      perm=$(stat -c '%a' "$key" 2>/dev/null || echo "")
+      perm=$(stat -c '%a' "$key" 2>/dev/null || stat -f '%Lp' "$key" 2>/dev/null || echo "")
       if [[ -n "$perm" && "$perm" != "600" && "$perm" != "400" ]]; then
         warn "Identity file permissions for $key are $perm (recommend 600)"
       fi
@@ -164,6 +173,7 @@ add_hop() {
   local desc="$alias = ${user}@${host}:${port}"
   [[ -n "${key:-}" ]] && desc+=" (key: $key)"
   HOP_DESCRIPTIONS+=("$desc")
+  HOP_LABEL[$alias]="${user}@${host}:${port}"
   HOP="$alias"
 }
 
@@ -219,17 +229,17 @@ if (( ${#TUNNEL_SPECS[@]} == 0 )); then
 fi
 
 # --- several tunnels (TUNNELS) ---------------------------------------------
-(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) || die "TUNNELS needs bash 5.1 or newer"
-
+# One shared SSH connection per host: each host asks for a password at most once.
 if (( ${#FORWARD_SPECS[@]} > 0 )); then
   TUNNEL_SPECS=("main $(IFS=, ; printf '%s' "${FORWARD_SPECS[*]}")" "${TUNNEL_SPECS[@]}")
 fi
 
 declare -A SEEN_NAMES=()
 TUNNEL_NAMES=()
-ALL_ARGS=()
-ARGS_START=()
-ARGS_LEN=()
+TUNNEL_CHAINS=()
+ALL_L=()
+L_START=()
+L_LEN=()
 for i in "${!TUNNEL_SPECS[@]}"; do
   read -r name fwds hops <<< "${TUNNEL_SPECS[$i]}"
   [[ -n "${name:-}" && -n "${fwds:-}" ]] || die "Invalid TUNNELS[$i]: expected \"NAME FORWARD[,FORWARD...] [HOP...]\""
@@ -244,35 +254,93 @@ for i in "${!TUNNEL_SPECS[@]}"; do
   (( ${#chain[@]} > 0 )) || die "Tunnel $name has no hops: set HOST_CHAIN or add hops to its TUNNELS entry"
 
   parse_forwards "$name" "${fwd_list[@]}"
-  build_ssh_args "${chain[@]}"
-  ARGS_START+=("${#ALL_ARGS[@]}")
-  ARGS_LEN+=("${#SSH_ARGS[@]}")
-  ALL_ARGS+=("${SSH_ARGS[@]}")
+  aliases=()
+  for hop in "${chain[@]}"; do
+    add_hop "$hop"
+    aliases+=("$HOP")
+  done
   TUNNEL_NAMES+=("$name")
+  TUNNEL_CHAINS+=("${aliases[*]}")
+  L_START+=("${#ALL_L[@]}")
+  L_LEN+=("${#CUR_L[@]}")
+  ALL_L+=("${CUR_L[@]}")
 
   info "Tunnel $name: $(printf '%s, ' "${CUR_DESC[@]}" | sed 's/, $//') via ${chain[*]%%|*}"
 done
 print_hops
 echo
 
-trap 'exit 130' INT TERM HUP
-for i in "${!TUNNEL_NAMES[@]}"; do
-  args=("${ALL_ARGS[@]:${ARGS_START[$i]}:${ARGS_LEN[$i]}}")
-  printf '[%s] ssh' "${TUNNEL_NAMES[$i]}"
-  printf ' %q' "${args[@]}"
-  echo
-  ssh "${args[@]}" > >(prefix_lines "${TUNNEL_NAMES[$i]}") 2>&1 &
-  TUNNEL_PIDS[$!]="${TUNNEL_NAMES[$i]}"
-done
-echo
-info "Started ${#TUNNEL_PIDS[@]} tunnels. Press Ctrl+C to stop all."
+declare -A IS_MASTER=()
+# Opens the shared connection to one hop through the hops before it.
+open_master() {
+  local alias="$1" jump="$2"
+  local -a args=(-F "$TMP_SSH_CONFIG" -o ControlMaster=yes -f -N)
+  if [[ -n "${IS_MASTER[$alias]:-}" ]]; then
+    return 0
+  fi
+  if [[ -n "$jump" ]]; then
+    args+=(-J "$jump")
+  fi
+  args+=("$alias")
+  info "Connecting ${HOP_LABEL[$alias]}"
+  ssh "${args[@]}" || return 1
+  IS_MASTER[$alias]=1
+  MASTERS+=("$alias")
+}
 
-while (( ${#TUNNEL_PIDS[@]} > 0 )); do
-  rc=0
-  done_pid=""
-  wait -n -p done_pid "${!TUNNEL_PIDS[@]}" || rc=$?
-  [[ -n "$done_pid" ]] || break
-  warn "Tunnel ${TUNNEL_PIDS[$done_pid]} exited (code $rc)"
-  unset "TUNNEL_PIDS[$done_pid]"
+trap 'exit 130' INT TERM HUP
+failed=0
+for i in "${!TUNNEL_NAMES[@]}"; do
+  name="${TUNNEL_NAMES[$i]}"
+  read -r -a aliases <<< "${TUNNEL_CHAINS[$i]}"
+  jump=""
+  ok=1
+  for alias in "${aliases[@]}"; do
+    if ! open_master "$alias" "$jump"; then
+      err "Tunnel $name: cannot connect to ${HOP_LABEL[$alias]}"
+      ok=0
+      break
+    fi
+    jump="${jump:+$jump,}$alias"
+  done
+  if (( ok == 0 )); then
+    failed=$((failed + 1))
+    continue
+  fi
+  for l in "${ALL_L[@]:${L_START[$i]}:${L_LEN[$i]}}"; do
+    if ! ssh -F "$TMP_SSH_CONFIG" -O forward -L "$l" "${aliases[-1]}" >/dev/null; then
+      err "Tunnel $name: forward $l failed"
+      ok=0
+    fi
+  done
+  if (( ok == 0 )); then
+    failed=$((failed + 1))
+    continue
+  fi
+  info "Tunnel $name is up"
 done
-exit 1
+(( ${#MASTERS[@]} > 0 )) || die "No connection was opened"
+echo
+if (( failed > 0 )); then
+  warn "$failed of ${#TUNNEL_NAMES[@]} tunnels failed, see the errors above"
+fi
+info "Tunnels run. Press Ctrl+C to stop all."
+
+declare -A LOST=()
+while :; do
+  sleep 5 &
+  wait $! || true
+  alive=0
+  for alias in "${MASTERS[@]}"; do
+    if ssh -F "$TMP_SSH_CONFIG" -O check "$alias" >/dev/null 2>&1; then
+      alive=$((alive + 1))
+      continue
+    fi
+    if [[ -z "${LOST[$alias]:-}" ]]; then
+      warn "Connection lost: ${HOP_LABEL[$alias]}"
+      LOST[$alias]=1
+    fi
+  done
+  (( alive > 0 )) || break
+done
+die "All connections are closed"

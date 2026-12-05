@@ -180,5 +180,35 @@ check "B7 port in use: tunnel dead" state_is e2e dead
 check "B8 preview shows bind error" preview_has e2e "Address already in use"
 "$UI" -d "$D" stop e2e >/dev/null 2>&1
 
+echo "################ Part C: TUNNELS, one login per host for many tunnels"
+logins() { grep -c 'Accepted publickey' "$W/sshd.log"; }
+logins_grew_by() { [[ $(($(logins) - before)) == "$1" ]]; }
+no_tt_ssh() { ! pgrep -f "[s]sh -F .*ControlMaster=yes.*$S" >/dev/null && ! pgrep -f "[s]sh -F .*-O forward.*$C1" >/dev/null; }
+C1=$((P + 21)) C2=$((P + 22)) C3=$((P + 23)) C4=$((P + 24))
+cat > "$D/multi.conf" <<CFG
+HOST_CHAIN=("$USER@127.0.0.1:$S|$W/id")
+TUNNELS=(
+  "g1 $C1:127.0.0.1:$B1"
+  "g2 $C2:127.0.0.1:$B2"
+  "t1 $C3:127.0.0.1:$B1  $USER@localhost:$S|$W/id"
+  "t2 $C4:127.0.0.1:$B2  $USER@localhost:$S|$W/id"
+)
+CFG
+before=$(logins)
+"$UI" -d "$D" up multi
+wait_until state_is multi up
+"$UI" -d "$D" status
+check "C1 TUNNELS config up in tt-ui" state_is multi up
+check "C2 gateway forward 1 answers" http_is "$C1" backend-one
+check "C3 gateway forward 2 answers" http_is "$C2" backend-two
+check "C4 second-host forward 1 answers" http_is "$C3" backend-one
+check "C5 second-host forward 2 answers" http_is "$C4" backend-two
+check "C6 one login per host (2 hosts, 4 tunnels)" logins_grew_by 2
+"$UI" -d "$D" stop multi
+wait_until ports_closed "$C1" "$C2" "$C3" "$C4"
+wait_until no_tt_ssh
+check "C7 stop closes all ports" ports_closed "$C1" "$C2" "$C3" "$C4"
+check "C8 stop leaves no ssh" no_tt_ssh
+
 echo "################ result: $fails failed"
 exit "$fails"

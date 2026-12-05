@@ -56,9 +56,10 @@ HOST_CHAIN=(
 
 ### Many tunnels in one config (`TUNNELS`)
 
-`TUNNELS` puts several tunnels with different last hops into one file. `tt` starts one SSH
-connection per entry, prefixes each output line with the tunnel name, and stops all of them on
-Ctrl+C. `HOST_CHAIN` is the first hops of every entry. Needs bash 5.1 or newer.
+`TUNNELS` puts several tunnels with different last hops into one file. `tt` opens one shared
+SSH connection per host (OpenSSH ControlMaster), one host after the other, so a password is asked
+at most once per host. All tunnels to that host use this connection. Ctrl+C closes all of them.
+`HOST_CHAIN` is the first hops of every entry. Needs bash 5.1 or newer.
 
 ```bash
 HOST_CHAIN=(
