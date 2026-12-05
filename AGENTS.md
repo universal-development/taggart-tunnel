@@ -2,12 +2,12 @@
 
 ## Project Structure & Module Organization
 - `bin/tt.sh`: Main Bash script that builds a multi-hop SSH tunnel using a generated, temporary SSH config.
-- `example-tt-chain.conf`: Sample config showing `LOCAL_PORT`, `REMOTE_HOST`, `REMOTE_PORT`, and `HOST_CHAIN`.
+- `example-tt-chain.conf`: Sample config showing the `FORWARDS` array (`LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` entries) and `HOST_CHAIN`.
 - `README.md` and `LICENSE`: Usage overview and license.
 
 ## Build, Test, and Development Commands
 - Run locally: `task run CONFIG=./example-tt-chain.conf`
-  - Starts a local forward from `LOCAL_PORT` to `REMOTE_HOST:REMOTE_PORT` through the `HOST_CHAIN`.
+  - Starts one local forward per `FORWARDS` entry through the `HOST_CHAIN`, in one SSH connection.
 - Lint: `task lint`
   - Runs `shellcheck` on `bin/tt.sh` (override with `SHELLCHECK=/path/to/shellcheck`).
 - Format: `task format`
@@ -18,7 +18,7 @@ Note: Install Task from https://taskfile.dev/#/installation.
 - Language: Bash with `set -euo pipefail` for safety.
 - Indentation: 2 spaces; avoid tabs.
 - Naming: Prefer lowercase, hyphen-separated file names (e.g., `tt.sh`), and uppercase for exported config vars (e.g., `LOCAL_PORT`).
-- Config files: `.conf` Bash-compatible files that can be `source`d; keep simple key/value plus the `HOST_CHAIN` array.
+- Config files: `.conf` Bash-compatible files that can be `source`d; keep simple key/value plus the `FORWARDS` and `HOST_CHAIN` arrays.
 
 ## Testing Guidelines
 - Smoke test: Use a safe target or dummy host and verify the printed SSH command without establishing a real connection (Ctrl+C to exit).

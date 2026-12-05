@@ -6,6 +6,7 @@ err()  { printf '❌ %s\n' "$*" >&2; }
 warn() { printf '⚠️  %s\n' "$*" >&2; }
 info() { printf '➜ %s\n' "$*"; }
 die()  { err "$*"; exit 1; }
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
 # --- input/config ----------------------------------------------------------
 CONFIG_FILE="${1:-./tt-chain.conf}"
@@ -14,12 +15,27 @@ CONFIG_FILE="${1:-./tt-chain.conf}"
 # shellcheck disable=SC1090
 source "$CONFIG_FILE"
 
-: "${LOCAL_PORT:?Missing LOCAL_PORT}"
-: "${REMOTE_HOST:?Missing REMOTE_HOST}"
-: "${REMOTE_PORT:?Missing REMOTE_PORT}"
-
 # NEW: configurable listen/bind address (defaults to localhost)
 LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1}"
+
+# Forwards as LOCAL_PORT:REMOTE_HOST:REMOTE_PORT entries
+FORWARD_SPECS=()
+if declare -p FORWARDS >/dev/null 2>&1; then
+  case "$(declare -p FORWARDS)" in
+    declare\ -a*) ;;
+    *) die "FORWARDS must be a Bash array, e.g. FORWARDS=(\"4000:10.0.0.5:3389\" \"2222:10.0.0.5:22\")" ;;
+  esac
+  FORWARD_SPECS+=("${FORWARDS[@]}")
+fi
+
+# Legacy single forward
+if [[ -n "${LOCAL_PORT:-}${REMOTE_HOST:-}${REMOTE_PORT:-}" ]]; then
+  : "${LOCAL_PORT:?Missing LOCAL_PORT}"
+  : "${REMOTE_HOST:?Missing REMOTE_HOST}"
+  : "${REMOTE_PORT:?Missing REMOTE_PORT}"
+  FORWARD_SPECS+=("${LOCAL_PORT}:${REMOTE_HOST}:${REMOTE_PORT}")
+fi
+(( ${#FORWARD_SPECS[@]} > 0 )) || die "No forwards: set the FORWARDS array or LOCAL_PORT, REMOTE_HOST and REMOTE_PORT"
 
 # Validate HOST_CHAIN as non-empty Bash array
 if ! declare -p HOST_CHAIN >/dev/null 2>&1; then
@@ -34,18 +50,39 @@ esac
 command -v ssh >/dev/null 2>&1 || die "ssh not found in PATH"
 
 # --- derive -L argument safely (IPv4/IPv6) --------------------------------
-# OpenSSH expects [bind_addr]:port:host:hostport if bind_addr is IPv6 literal.
+# OpenSSH expects IPv6 literals in brackets: [bind_addr]:port:[host]:hostport.
 build_L_arg() {
   local bind="$1" lport="$2" rhost="$3" rport="$4"
   if [[ "$bind" == *:* && "$bind" != \[*\] ]]; then
-    # looks like a raw IPv6 literal; wrap in brackets
-    printf '[%s]:%s:%s:%s' "$bind" "$lport" "$rhost" "$rport"
-  else
-    printf '%s:%s:%s:%s' "$bind" "$lport" "$rhost" "$rport"
+    bind="[$bind]"
   fi
+  if [[ "$rhost" == *:* && "$rhost" != \[*\] ]]; then
+    rhost="[$rhost]"
+  fi
+  printf '%s:%s:%s:%s' "$bind" "$lport" "$rhost" "$rport"
 }
 
-L_SPEC="$(build_L_arg "$LISTEN_ADDR" "$LOCAL_PORT" "$REMOTE_HOST" "$REMOTE_PORT")"
+L_SPECS=()
+FORWARD_DESCRIPTIONS=()
+declare -A SEEN_LOCAL_PORTS=()
+for i in "${!FORWARD_SPECS[@]}"; do
+  spec="${FORWARD_SPECS[$i]}"
+  [[ "$spec" == *:*:* ]] || die "Invalid forward [$i] '$spec': expected LOCAL_PORT:REMOTE_HOST:REMOTE_PORT"
+  lport="${spec%%:*}"
+  rest="${spec#*:}"
+  rport="${rest##*:}"
+  rhost="${rest%:*}"
+  valid_port "$lport" || die "Invalid local port in forward [$i] '$spec': $lport"
+  valid_port "$rport" || die "Invalid remote port in forward [$i] '$spec': $rport"
+  [[ -n "$rhost" && "$rhost" != *[[:space:]]* ]] || die "Invalid remote host in forward [$i] '$spec': '$rhost'"
+  lport=$((10#$lport))
+  rport=$((10#$rport))
+  [[ -z "${SEEN_LOCAL_PORTS[$lport]:-}" ]] || die "Duplicate local port $lport in forward [$i] '$spec'"
+  SEEN_LOCAL_PORTS[$lport]=1
+
+  L_SPECS+=("$(build_L_arg "$LISTEN_ADDR" "$lport" "$rhost" "$rport")")
+  FORWARD_DESCRIPTIONS+=("${LISTEN_ADDR}:${lport} → ${rhost}:${rport}")
+done
 
 # Friendly warnings for wide binds
 case "$LISTEN_ADDR" in
@@ -120,34 +157,32 @@ if (( NUM_HOPS > 1 )); then
   JUMP_CHAIN=$(IFS=, ; printf '%s' "${_jump_aliases[*]}")
 fi
 
+SSH_ARGS=(-F "$TMP_SSH_CONFIG")
+if [[ -n "$JUMP_CHAIN" ]]; then
+  SSH_ARGS+=(-J "$JUMP_CHAIN")
+fi
+SSH_ARGS+=(-o ExitOnForwardFailure=yes -N)
+for l_spec in "${L_SPECS[@]}"; do
+  SSH_ARGS+=(-L "$l_spec")
+done
+SSH_ARGS+=("$FINAL_ALIAS")
+
 # --- logging ---------------------------------------------------------------
-info "Forwarding ${LISTEN_ADDR}:${LOCAL_PORT} → ${REMOTE_HOST}:${REMOTE_PORT}"
+info "Forwards (${#FORWARD_DESCRIPTIONS[@]}):"
+for j in "${!FORWARD_DESCRIPTIONS[@]}"; do
+  printf '   [%d] %s\n' "$j" "${FORWARD_DESCRIPTIONS[$j]}"
+done
 info "Hops (${NUM_HOPS}):"
 for j in "${!HOP_DESCRIPTIONS[@]}"; do
   printf '   [%d] %s\n' "$j" "${HOP_DESCRIPTIONS[$j]}"
 done
 echo
 echo "SSH command:"
-if [[ -n "$JUMP_CHAIN" ]]; then
-  echo "  ssh -F $TMP_SSH_CONFIG -J $JUMP_CHAIN -o ExitOnForwardFailure=yes -N -L '$L_SPEC' $FINAL_ALIAS"
-else
-  echo "  ssh -F $TMP_SSH_CONFIG -o ExitOnForwardFailure=yes -N -L '$L_SPEC' $FINAL_ALIAS"
-fi
+printf '  ssh'
+printf ' %q' "${SSH_ARGS[@]}"
+echo
 echo
 
 # --- execute ---------------------------------------------------------------
-if [[ -n "$JUMP_CHAIN" ]]; then
-  ssh -F "$TMP_SSH_CONFIG" \
-    -J "$JUMP_CHAIN" \
-    -o ExitOnForwardFailure=yes \
-    -N \
-    -L "$L_SPEC" \
-    "$FINAL_ALIAS"
-else
-  ssh -F "$TMP_SSH_CONFIG" \
-    -o ExitOnForwardFailure=yes \
-    -N \
-    -L "$L_SPEC" \
-    "$FINAL_ALIAS"
-fi
+ssh "${SSH_ARGS[@]}"
 
