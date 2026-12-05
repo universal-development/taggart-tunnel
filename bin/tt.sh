@@ -7,6 +7,8 @@ warn() { printf '⚠️  %s\n' "$*" >&2; }
 info() { printf '➜ %s\n' "$*"; }
 die()  { err "$*"; exit 1; }
 valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+is_array() { [[ "$(declare -p "$1" 2>/dev/null)" == "declare -a"* ]]; }
+prefix_lines() { local line; while IFS= read -r line; do printf '[%s] %s\n' "$1" "$line"; done; }
 
 # --- input/config ----------------------------------------------------------
 CONFIG_FILE="${1:-./tt-chain.conf}"
@@ -21,10 +23,7 @@ LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1}"
 # Forwards as LOCAL_PORT:REMOTE_HOST:REMOTE_PORT entries
 FORWARD_SPECS=()
 if declare -p FORWARDS >/dev/null 2>&1; then
-  case "$(declare -p FORWARDS)" in
-    declare\ -a*) ;;
-    *) die "FORWARDS must be a Bash array, e.g. FORWARDS=(\"4000:10.0.0.5:3389\" \"2222:10.0.0.5:22\")" ;;
-  esac
+  is_array FORWARDS || die "FORWARDS must be a Bash array, e.g. FORWARDS=(\"4000:10.0.0.5:3389\" \"2222:10.0.0.5:22\")"
   FORWARD_SPECS+=("${FORWARDS[@]}")
 fi
 
@@ -35,17 +34,26 @@ if [[ -n "${LOCAL_PORT:-}${REMOTE_HOST:-}${REMOTE_PORT:-}" ]]; then
   : "${REMOTE_PORT:?Missing REMOTE_PORT}"
   FORWARD_SPECS+=("${LOCAL_PORT}:${REMOTE_HOST}:${REMOTE_PORT}")
 fi
-(( ${#FORWARD_SPECS[@]} > 0 )) || die "No forwards: set the FORWARDS array or LOCAL_PORT, REMOTE_HOST and REMOTE_PORT"
 
-# Validate HOST_CHAIN as non-empty Bash array
-if ! declare -p HOST_CHAIN >/dev/null 2>&1; then
-  die "Missing HOST_CHAIN array"
+# Several tunnels in one config: "NAME FORWARD[,FORWARD...] [HOP...]", hops come after HOST_CHAIN
+TUNNEL_SPECS=()
+if declare -p TUNNELS >/dev/null 2>&1; then
+  is_array TUNNELS || die "TUNNELS must be a Bash array, e.g. TUNNELS=(\"web 8080:127.0.0.1:80 user@10.0.0.5:22|~/.ssh/key\")"
+  TUNNEL_SPECS+=("${TUNNELS[@]}")
 fi
-case "$(declare -p HOST_CHAIN)" in
-  declare\ -a*) ;;
-  *) die "HOST_CHAIN must be a Bash array, e.g. HOST_CHAIN=(user@host:22|~/.ssh/key)" ;;
-esac
-(( ${#HOST_CHAIN[@]} > 0 )) || die "HOST_CHAIN is empty"
+(( ${#FORWARD_SPECS[@]} + ${#TUNNEL_SPECS[@]} > 0 )) ||
+  die "No forwards: set FORWARDS, TUNNELS, or LOCAL_PORT, REMOTE_HOST and REMOTE_PORT"
+
+# HOST_CHAIN: hops of the tunnel, or the first hops of every TUNNELS entry
+CHAIN_PREFIX=()
+if declare -p HOST_CHAIN >/dev/null 2>&1; then
+  is_array HOST_CHAIN || die "HOST_CHAIN must be a Bash array, e.g. HOST_CHAIN=(user@host:22|~/.ssh/key)"
+  CHAIN_PREFIX+=("${HOST_CHAIN[@]}")
+fi
+if (( ${#TUNNEL_SPECS[@]} == 0 )); then
+  declare -p HOST_CHAIN >/dev/null 2>&1 || die "Missing HOST_CHAIN array"
+  (( ${#CHAIN_PREFIX[@]} > 0 )) || die "HOST_CHAIN is empty"
+fi
 
 command -v ssh >/dev/null 2>&1 || die "ssh not found in PATH"
 
@@ -62,27 +70,33 @@ build_L_arg() {
   printf '%s:%s:%s:%s' "$bind" "$lport" "$rhost" "$rport"
 }
 
-L_SPECS=()
-FORWARD_DESCRIPTIONS=()
 declare -A SEEN_LOCAL_PORTS=()
-for i in "${!FORWARD_SPECS[@]}"; do
-  spec="${FORWARD_SPECS[$i]}"
-  [[ "$spec" == *:*:* ]] || die "Invalid forward [$i] '$spec': expected LOCAL_PORT:REMOTE_HOST:REMOTE_PORT"
-  lport="${spec%%:*}"
-  rest="${spec#*:}"
-  rport="${rest##*:}"
-  rhost="${rest%:*}"
-  valid_port "$lport" || die "Invalid local port in forward [$i] '$spec': $lport"
-  valid_port "$rport" || die "Invalid remote port in forward [$i] '$spec': $rport"
-  [[ -n "$rhost" && "$rhost" != *[[:space:]]* ]] || die "Invalid remote host in forward [$i] '$spec': '$rhost'"
-  lport=$((10#$lport))
-  rport=$((10#$rport))
-  [[ -z "${SEEN_LOCAL_PORTS[$lport]:-}" ]] || die "Duplicate local port $lport in forward [$i] '$spec'"
-  SEEN_LOCAL_PORTS[$lport]=1
-
-  L_SPECS+=("$(build_L_arg "$LISTEN_ADDR" "$lport" "$rhost" "$rport")")
-  FORWARD_DESCRIPTIONS+=("${LISTEN_ADDR}:${lport} → ${rhost}:${rport}")
-done
+# Checks forward specs; sets CUR_L (-L values) and CUR_DESC (log lines).
+parse_forwards() {
+  local label="$1" i spec where lport rest rport rhost
+  shift
+  CUR_L=()
+  CUR_DESC=()
+  i=0
+  for spec in "$@"; do
+    where="${label:+$label/}$i"
+    i=$((i + 1))
+    [[ "$spec" == *:*:* ]] || die "Invalid forward [$where] '$spec': expected LOCAL_PORT:REMOTE_HOST:REMOTE_PORT"
+    lport="${spec%%:*}"
+    rest="${spec#*:}"
+    rport="${rest##*:}"
+    rhost="${rest%:*}"
+    valid_port "$lport" || die "Invalid local port in forward [$where] '$spec': $lport"
+    valid_port "$rport" || die "Invalid remote port in forward [$where] '$spec': $rport"
+    [[ -n "$rhost" && "$rhost" != *[[:space:]]* ]] || die "Invalid remote host in forward [$where] '$spec': '$rhost'"
+    lport=$((10#$lport))
+    rport=$((10#$rport))
+    [[ -z "${SEEN_LOCAL_PORTS[$lport]:-}" ]] || die "Duplicate local port $lport in forward [$where] '$spec'"
+    SEEN_LOCAL_PORTS[$lport]=1
+    CUR_L+=("$(build_L_arg "$LISTEN_ADDR" "$lport" "$rhost" "$rport")")
+    CUR_DESC+=("${LISTEN_ADDR}:${lport} → ${rhost}:${rport}")
+  done
+}
 
 # Friendly warnings for wide binds
 case "$LISTEN_ADDR" in
@@ -91,7 +105,8 @@ esac
 
 # --- temp ssh config -------------------------------------------------------
 TMP_SSH_CONFIG=$(mktemp)
-trap 'rm -f "$TMP_SSH_CONFIG"' EXIT
+declare -A TUNNEL_PIDS=()
+trap 'if (( ${#TUNNEL_PIDS[@]} > 0 )); then kill "${!TUNNEL_PIDS[@]}" 2>/dev/null || true; fi; rm -f "$TMP_SSH_CONFIG"' EXIT
 
 # Global defaults to improve tunnel reliability and avoid hostkey prompts
 {
@@ -101,23 +116,26 @@ trap 'rm -f "$TMP_SSH_CONFIG"' EXIT
   echo "  ServerAliveCountMax 3"
 } >> "$TMP_SSH_CONFIG"
 
-ALIASES=()
+declare -A HOP_ALIAS=()
 HOP_DESCRIPTIONS=()
-
-# Build SSH config entries for each hop alias
-for i in "${!HOST_CHAIN[@]}"; do
-  entry="${HOST_CHAIN[$i]}"
-  [[ -n "$entry" ]] || die "Empty HOST_CHAIN entry at index $i"
+# Writes one Host block per distinct hop; sets HOP to its alias.
+add_hop() {
+  local entry="$1" userhostport key user hostport host port alias perm
+  if [[ -n "${HOP_ALIAS[$entry]:-}" ]]; then
+    HOP="${HOP_ALIAS[$entry]}"
+    return 0
+  fi
+  [[ -n "$entry" ]] || die "Empty hop entry"
 
   IFS='|' read -r userhostport key <<< "$entry"
   IFS='@' read -r user hostport <<< "$userhostport"
-  [[ -n "${user:-}" && -n "${hostport:-}" ]] || die "Invalid HOST_CHAIN[$i]: expected user@host[:port][|key]"
+  [[ -n "${user:-}" && -n "${hostport:-}" ]] || die "Invalid hop '$entry': expected user@host[:port][|key]"
   IFS=':' read -r host port <<< "$hostport"
   port="${port:-22}"
-  [[ "$port" =~ ^[0-9]+$ ]] || die "Invalid port for HOST_CHAIN[$i]: $port"
+  [[ "$port" =~ ^[0-9]+$ ]] || die "Invalid port in hop '$entry': $port"
 
-  alias="hop${i}"
-  ALIASES+=("$alias")
+  alias="hop${#HOP_ALIAS[@]}"
+  HOP_ALIAS[$entry]="$alias"
 
   # expand ~ in key path if provided
   if [[ -n "${key:-}" ]]; then
@@ -143,46 +161,118 @@ for i in "${!HOST_CHAIN[@]}"; do
     echo "  UserKnownHostsFile /dev/null"
   } >> "$TMP_SSH_CONFIG"
 
-  desc="$alias = ${user}@${host}:${port}"
+  local desc="$alias = ${user}@${host}:${port}"
   [[ -n "${key:-}" ]] && desc+=" (key: $key)"
   HOP_DESCRIPTIONS+=("$desc")
-done
+  HOP="$alias"
+}
 
-# Determine final host and optional jump chain for -J
-NUM_HOPS=${#ALIASES[@]}
-FINAL_ALIAS="${ALIASES[$((NUM_HOPS-1))]}"
-JUMP_CHAIN=""
-if (( NUM_HOPS > 1 )); then
-  mapfile -t _jump_aliases < <(printf '%s\n' "${ALIASES[@]:0:$((NUM_HOPS-1))}")
-  JUMP_CHAIN=$(IFS=, ; printf '%s' "${_jump_aliases[*]}")
+# Sets SSH_ARGS for a hop chain and the -L values in CUR_L.
+build_ssh_args() {
+  local hop l jump=""
+  local -a aliases=()
+  for hop in "$@"; do
+    add_hop "$hop"
+    aliases+=("$HOP")
+  done
+  if (( ${#aliases[@]} > 1 )); then
+    jump=$(IFS=, ; printf '%s' "${aliases[*]:0:${#aliases[@]}-1}")
+  fi
+  SSH_ARGS=(-F "$TMP_SSH_CONFIG")
+  if [[ -n "$jump" ]]; then
+    SSH_ARGS+=(-J "$jump")
+  fi
+  SSH_ARGS+=(-o ExitOnForwardFailure=yes -N)
+  for l in "${CUR_L[@]}"; do
+    SSH_ARGS+=(-L "$l")
+  done
+  SSH_ARGS+=("${aliases[-1]}")
+}
+
+print_hops() {
+  local j
+  info "Hops (${#HOP_DESCRIPTIONS[@]}):"
+  for j in "${!HOP_DESCRIPTIONS[@]}"; do
+    printf '   [%d] %s\n' "$j" "${HOP_DESCRIPTIONS[$j]}"
+  done
+}
+
+# --- one tunnel ------------------------------------------------------------
+if (( ${#TUNNEL_SPECS[@]} == 0 )); then
+  parse_forwards "" "${FORWARD_SPECS[@]}"
+  build_ssh_args "${CHAIN_PREFIX[@]}"
+
+  info "Forwards (${#CUR_DESC[@]}):"
+  for j in "${!CUR_DESC[@]}"; do
+    printf '   [%d] %s\n' "$j" "${CUR_DESC[$j]}"
+  done
+  print_hops
+  echo
+  echo "SSH command:"
+  printf '  ssh'
+  printf ' %q' "${SSH_ARGS[@]}"
+  echo
+  echo
+
+  ssh "${SSH_ARGS[@]}"
+  exit $?
 fi
 
-SSH_ARGS=(-F "$TMP_SSH_CONFIG")
-if [[ -n "$JUMP_CHAIN" ]]; then
-  SSH_ARGS+=(-J "$JUMP_CHAIN")
+# --- several tunnels (TUNNELS) ---------------------------------------------
+(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) || die "TUNNELS needs bash 5.1 or newer"
+
+if (( ${#FORWARD_SPECS[@]} > 0 )); then
+  TUNNEL_SPECS=("main $(IFS=, ; printf '%s' "${FORWARD_SPECS[*]}")" "${TUNNEL_SPECS[@]}")
 fi
-SSH_ARGS+=(-o ExitOnForwardFailure=yes -N)
-for l_spec in "${L_SPECS[@]}"; do
-  SSH_ARGS+=(-L "$l_spec")
-done
-SSH_ARGS+=("$FINAL_ALIAS")
 
-# --- logging ---------------------------------------------------------------
-info "Forwards (${#FORWARD_DESCRIPTIONS[@]}):"
-for j in "${!FORWARD_DESCRIPTIONS[@]}"; do
-  printf '   [%d] %s\n' "$j" "${FORWARD_DESCRIPTIONS[$j]}"
+declare -A SEEN_NAMES=()
+TUNNEL_NAMES=()
+ALL_ARGS=()
+ARGS_START=()
+ARGS_LEN=()
+for i in "${!TUNNEL_SPECS[@]}"; do
+  read -r name fwds hops <<< "${TUNNEL_SPECS[$i]}"
+  [[ -n "${name:-}" && -n "${fwds:-}" ]] || die "Invalid TUNNELS[$i]: expected \"NAME FORWARD[,FORWARD...] [HOP...]\""
+  [[ -z "${SEEN_NAMES[$name]:-}" ]] || die "Duplicate tunnel name in TUNNELS: $name"
+  SEEN_NAMES[$name]=1
+  IFS=, read -r -a fwd_list <<< "$fwds"
+  hop_list=()
+  if [[ -n "${hops:-}" && "$hops" != "-" ]]; then
+    read -r -a hop_list <<< "$hops"
+  fi
+  chain=("${CHAIN_PREFIX[@]}" "${hop_list[@]}")
+  (( ${#chain[@]} > 0 )) || die "Tunnel $name has no hops: set HOST_CHAIN or add hops to its TUNNELS entry"
+
+  parse_forwards "$name" "${fwd_list[@]}"
+  build_ssh_args "${chain[@]}"
+  ARGS_START+=("${#ALL_ARGS[@]}")
+  ARGS_LEN+=("${#SSH_ARGS[@]}")
+  ALL_ARGS+=("${SSH_ARGS[@]}")
+  TUNNEL_NAMES+=("$name")
+
+  info "Tunnel $name: $(printf '%s, ' "${CUR_DESC[@]}" | sed 's/, $//') via ${chain[*]%%|*}"
 done
-info "Hops (${NUM_HOPS}):"
-for j in "${!HOP_DESCRIPTIONS[@]}"; do
-  printf '   [%d] %s\n' "$j" "${HOP_DESCRIPTIONS[$j]}"
+print_hops
+echo
+
+trap 'exit 130' INT TERM HUP
+for i in "${!TUNNEL_NAMES[@]}"; do
+  args=("${ALL_ARGS[@]:${ARGS_START[$i]}:${ARGS_LEN[$i]}}")
+  printf '[%s] ssh' "${TUNNEL_NAMES[$i]}"
+  printf ' %q' "${args[@]}"
+  echo
+  ssh "${args[@]}" > >(prefix_lines "${TUNNEL_NAMES[$i]}") 2>&1 &
+  TUNNEL_PIDS[$!]="${TUNNEL_NAMES[$i]}"
 done
 echo
-echo "SSH command:"
-printf '  ssh'
-printf ' %q' "${SSH_ARGS[@]}"
-echo
-echo
+info "Started ${#TUNNEL_PIDS[@]} tunnels. Press Ctrl+C to stop all."
 
-# --- execute ---------------------------------------------------------------
-ssh "${SSH_ARGS[@]}"
-
+while (( ${#TUNNEL_PIDS[@]} > 0 )); do
+  rc=0
+  done_pid=""
+  wait -n -p done_pid "${!TUNNEL_PIDS[@]}" || rc=$?
+  [[ -n "$done_pid" ]] || break
+  warn "Tunnel ${TUNNEL_PIDS[$done_pid]} exited (code $rc)"
+  unset "TUNNEL_PIDS[$done_pid]"
+done
+exit 1

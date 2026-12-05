@@ -80,13 +80,19 @@ tag_of() { printf '%s%s' "$PREFIX" "${1//[.:]/-}"; }
 config_summary() {
   (
     set +eu
-    LOCAL_PORT="" REMOTE_HOST="" REMOTE_PORT="" LISTEN_ADDR="" FORWARDS=()
+    LOCAL_PORT="" REMOTE_HOST="" REMOTE_PORT="" LISTEN_ADDR="" FORWARDS=() TUNNELS=()
     # shellcheck disable=SC1090
     source "$1" >/dev/null 2>&1
-    local specs=("${FORWARDS[@]}") spec ports="" fwd=""
+    local specs=("${FORWARDS[@]}") spec ports="" fwd="" entry name fwds
+    local -a list
     if [[ -n "$LOCAL_PORT" ]]; then
       specs+=("${LOCAL_PORT}:${REMOTE_HOST:-?}:${REMOTE_PORT:-?}")
     fi
+    for entry in "${TUNNELS[@]}"; do
+      read -r name fwds _ <<< "$entry"
+      IFS=, read -r -a list <<< "$fwds"
+      specs+=("${list[@]}")
+    done
     for spec in "${specs[@]}"; do
       ports+="${ports:+,}${spec%%:*}"
       fwd+="${fwd:+, }${spec%%:*} -> ${spec#*:}"

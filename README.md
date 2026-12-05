@@ -54,6 +54,23 @@ HOST_CHAIN=(
 
 ```
 
+### Many tunnels in one config (`TUNNELS`)
+
+`TUNNELS` puts several tunnels with different last hops into one file. `tt` starts one SSH
+connection per entry, prefixes each output line with the tunnel name, and stops all of them on
+Ctrl+C. `HOST_CHAIN` is the first hops of every entry. Needs bash 5.1 or newer.
+
+```bash
+HOST_CHAIN=(
+  "jumpbox@gateway.example.com:22022|~/.ssh/gateway.pem"
+)
+# "NAME  LOCAL:HOST:PORT[,LOCAL:HOST:PORT...]  [HOP...]" (hops come after HOST_CHAIN)
+TUNNELS=(
+  "web   8080:10.0.0.9:80"                                        # forward from the gateway
+  "desk  4000:127.0.0.1:3389,2222:127.0.0.1:22  user@10.0.0.5:22|~/.ssh/desk.pem"
+)
+```
+
 - All forwards use one SSH connection through the same `HOST_CHAIN`.
 - Each local port must be unique. If one local port is not available, the tunnel does not start.
 - `LISTEN_ADDR` (default `127.0.0.1`) applies to all forwards.
